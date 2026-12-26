@@ -221,3 +221,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# --- Fantasy Overlay ---
+# generated copy of the main script made by the build scripts
+packaging/FantasyOverlay.pyw
+# local window/league state (personal; the real one with ESPN cookies lives in AppData)
+overlay_state*.json

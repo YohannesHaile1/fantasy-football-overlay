@@ -1,0 +1,23 @@
+Fantasy Overlay on a Mac
+========================
+
+Option A - run it directly (simplest)
+  1. Install Python 3 from https://www.python.org/downloads/
+  2. Open Terminal and run once:
+         python3 -m pip install pillow resvg-py certifi
+  3. Run it:
+         python3 fantasy_overlay_setup_test.pyw
+
+Option B - build a FantasyOverlay.app you can double-click
+  1. Install Python 3 from https://www.python.org/downloads/
+  2. Copy this whole "Fantasy Overlay" folder to the Mac.
+  3. In Terminal, from the "packaging" folder:
+         bash build_mac.sh
+  4. The app appears in the "dist" folder. The first time, right-click it > Open
+     (macOS blocks apps from unregistered developers until you do this once).
+
+Using it on a Mac
+  - Right-click (two-finger click, or Control+click) for the menu.
+  - Scroll on the overlay to switch matchups; drag to move; drag a corner to resize.
+  - It stays above normal windows, but can't float over full-screen apps/videos
+    (macOS puts those in their own Space).
