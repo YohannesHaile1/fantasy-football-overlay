@@ -21,6 +21,7 @@ CACHE_ON = True                  # right-click > Cache data (saved per user)
 # -----------------------------------------------------------------------------
 
 import ctypes
+import gzip
 import io
 import json
 import math
@@ -34,6 +35,7 @@ import tkinter.font as tkfont
 from tkinter import ttk
 import urllib.error
 import urllib.request
+import zlib
 
 from PIL import Image, ImageDraw, ImageTk
 
@@ -43,6 +45,84 @@ except ImportError:          # SVG logos fall back to initials
     resvg_py = None
 
 REFRESH_SECONDS = max(5, REFRESH_SECONDS)
+IDLE_REFRESH_SECONDS = 60        # when no game is live or about to start
+SOON_MINUTES = 20                # "about to start": kickoff within this many minutes
+
+
+def play_alert_sound(root):
+    try:
+        if IS_WIN:
+            import winsound
+            winsound.MessageBeep(0x40)                 # the Windows "asterisk" chime
+        else:
+            root.bell()
+    except Exception:
+        pass
+
+
+def _startup_link():
+    """Path of the shortcut in the Windows Startup folder (None elsewhere)."""
+    if not IS_WIN:
+        return None
+    appdata = os.environ.get("APPDATA")
+    return os.path.join(appdata, "Microsoft", "Windows", "Start Menu", "Programs", "Startup",
+                        "Fantasy Overlay.lnk") if appdata else None
+
+
+def startup_enabled():
+    link = _startup_link()
+    return bool(link and os.path.exists(link))
+
+
+def set_startup(on):
+    """Add / remove a Startup-folder shortcut so the overlay opens when Windows starts.
+    Returns True on success."""
+    link = _startup_link()
+    if not link:
+        return False
+    try:
+        if not on:
+            if os.path.exists(link):
+                os.remove(link)
+            return True
+        if getattr(sys, "frozen", False):              # the built .exe
+            target, args = sys.executable, ""
+        else:                                          # running the script: use pythonw
+            exe = sys.executable
+            pyw = os.path.join(os.path.dirname(exe), "pythonw.exe")
+            target, args = (pyw if os.path.exists(pyw) else exe), f'"{os.path.abspath(__file__)}"'
+        ps = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:FO_LINK);"
+              "$s.TargetPath=$env:FO_TARGET;$s.Arguments=$env:FO_ARGS;"
+              "$s.WorkingDirectory=$env:FO_DIR;$s.Save()")
+        env = dict(os.environ, FO_LINK=link, FO_TARGET=target, FO_ARGS=args,
+                   FO_DIR=os.path.dirname(os.path.abspath(target if not args else __file__)))
+        import subprocess
+        subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], env=env,
+                       check=True, capture_output=True, creationflags=0x08000000)  # no console
+        return os.path.exists(link)
+    except Exception:
+        return False
+
+
+def refresh_delay(now=None, scores=None):
+    """Seconds until the next refresh: fast while a game is live or kicks off soon
+    (or before the first scoreboard arrives), slow otherwise."""
+    from datetime import datetime, timezone
+    scores = NFL_SCORES if scores is None else scores
+    if not scores:
+        return REFRESH_SECONDS
+    now = now or datetime.now(timezone.utc)
+    for g in scores:
+        if g["state"] == "in":
+            return REFRESH_SECONDS
+        if g["state"] == "pre":
+            try:
+                t = datetime.fromisoformat(g["date"].replace("Z", "+00:00"))
+            except (ValueError, AttributeError):
+                continue
+            if (t - now).total_seconds() <= SOON_MINUTES * 60:
+                return REFRESH_SECONDS
+    return IDLE_REFRESH_SECONDS
 
 LEAGUE_URL = ("https://lm-api-reads.fantasy.espn.com/apis/v3/games/ffl/seasons/"
               f"{SEASON}/segments/0/leagues/{LEAGUE_ID}")
@@ -59,12 +139,12 @@ SLOT_ORDER = [0, 2, 3, 4, 5, 6, 23, 7, 16, 17]
 
 # colours (iOS dark widget look)
 KEY = "#000001"       # transparent window key (corners)
-PANEL = "#111113"     # same dark tone as the player card
-BORDER = "#2c2c2e"
-PILL = "#2c2c2e"
-TRACK = "#2c2c2e"
+PANEL = "#0f131a"     # same dark tone as the player card
+BORDER = "#2a3340"
+PILL = "#2a3340"
+TRACK = "#2a3340"
 WHITE = "#ffffff"
-GREY = "#a1a1a6"     # secondary text: readable on the dark panels
+GREY = "#a3adbd"     # secondary text: readable on the dark panels
 GREEN = "#30d158"
 RED = "#ff453a"
 GOLD = "#ffd60a"
@@ -79,6 +159,9 @@ SS = 3                # supersampling for smooth shapes
 IS_WIN = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
 FONT = "Segoe UI" if IS_WIN else "Helvetica Neue" if IS_MAC else "DejaVu Sans"
+# scoreboard numbers and titles: Bahnschrift (Windows' DIN-style face) where it exists
+DISPLAY_FONT = "Bahnschrift" if IS_WIN else FONT
+DISPLAY_KEYS = {"title", "score", "pts", "pct", "abbr"}
 
 
 # ------------------------------------------------------------------ data ----
@@ -89,10 +172,34 @@ except Exception:
     SSL_CTX = None
 
 
+# custom team logos members upload live here and need the ESPN sign-in to download
+LOGIN_IMAGE_HOST = "https://mystique-api.fantasy.espn.com/"
+
+
 def http_get(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=10, context=SSL_CTX) as resp:
-        return resp.read()
+    headers = {"User-Agent": "Mozilla/5.0"}
+    if url.startswith(LOGIN_IMAGE_HOST):
+        cookie = espn_cookie()
+        if cookie:
+            headers["Cookie"] = cookie
+    return fetch_bytes(urllib.request.Request(url, headers=headers), 10)
+
+
+def fetch_bytes(req, timeout):
+    """Download a request's body, asking for it compressed (ESPN's JSON shrinks ~85%)
+    and unpacking it here. HTTP errors are raised as usual."""
+    req.add_header("Accept-Encoding", "gzip, deflate")
+    with urllib.request.urlopen(req, timeout=timeout, context=SSL_CTX) as resp:
+        data = resp.read()
+        enc = (resp.headers.get("Content-Encoding") or "").lower()
+    if enc == "gzip":
+        return gzip.decompress(data)
+    if enc == "deflate":
+        try:
+            return zlib.decompress(data)
+        except zlib.error:                     # raw deflate without the zlib header
+            return zlib.decompress(data, -zlib.MAX_WBITS)
+    return data
 
 
 def get_json(url):
@@ -200,7 +307,11 @@ def nfl_games(week):
                         home if has == str(home["team"].get("id")) else None
                     if side:
                         down_c = team_text_color(side["team"])
+                link = next((l_.get("href") for l_ in event.get("links", [])      # ESPN game page
+                             if "desktop" in (l_.get("rel") or []) and "event" in (l_.get("rel") or [])), "")
                 scores.append({"down": down, "dc": down_c, "spot": spot,
+                               "rz": bool(sit.get("isRedZone")) and bool(down), "link": link,
+                               "ids": {int(away["team"]["id"]), int(home["team"]["id"])},
                                "away": away["team"].get("abbreviation", ""),
                                "home": home["team"].get("abbreviation", ""),
                                "ac": team_text_color(away["team"]), "hc": team_text_color(home["team"]),
@@ -274,6 +385,81 @@ def stat_line(st, pos):
     return line or "No stats yet"
 
 
+BAD_STATUS = {"OUT": "OUT", "INJURY_RESERVE": "IR", "SUSPENSION": "SUSPENDED"}
+SWAP_MARGIN = 1.0      # a bench player must project this much higher to be suggested
+
+
+def lineup_issues(starters, bench):
+    """{starter id: (note, color)} for starters that can still be changed (game not started):
+    a bye / OUT / IR / suspended / doubtful warning, and a bench player who can fill
+    that slot and projects higher (or anyone healthy, when the starter is out)."""
+    notes, bad = {}, {}
+    for p in starters:
+        if p["state"] not in ("pre", "bye"):
+            continue
+        inj = (p.get("injury") or "").upper()
+        if p["state"] == "bye":
+            notes[p["id"]], bad[p["id"]] = ("BYE WEEK", RED), True
+        elif inj in BAD_STATUS:
+            notes[p["id"]], bad[p["id"]] = (BAD_STATUS[inj], RED), True
+        elif inj == "DOUBTFUL":
+            notes[p["id"]], bad[p["id"]] = ("DOUBTFUL", GOLD), False
+    cands = [b for b in bench if b["slot"] == 20 and b["state"] == "pre"
+             and (b.get("injury") or "").upper() not in BAD_STATUS and b["pregame"] > 0]
+    options = []                      # (gain, starter, bench player)
+    for p in starters:
+        if p["state"] not in ("pre", "bye"):
+            continue
+        for b in cands:
+            if p["slot"] not in b.get("elig", []):
+                continue
+            gain = b["pregame"] - (0 if bad.get(p["id"]) else p["pregame"])
+            if gain > (0 if bad.get(p["id"]) else SWAP_MARGIN):
+                options.append((gain, p, b))
+    used_s, used_b = set(), set()
+    for gain, p, b in sorted(options, key=lambda o: -o[0]):
+        if p["id"] in used_s or b["id"] in used_b:
+            continue
+        used_s.add(p["id"]); used_b.add(b["id"])
+        first = notes.get(p["id"], ("", None))[0]
+        note = f"{first} · " if first else ""
+        notes[p["id"]] = (f"{note}↑ {b['short']} {b['pregame']:.1f}", RED if bad.get(p["id"]) else GOLD)
+    return notes
+
+
+def best_lineup(starters, bench):
+    """Highest score possible from this roster's actual points, filling the same lineup
+    slots with eligible players (bench included, IR excluded)."""
+    slots = [p["slot"] for p in starters]
+    pool = starters + [b for b in bench if b["slot"] == 20]
+    # most restrictive slots first keeps the search small
+    slots.sort(key=lambda sl: sum(1 for q in pool if sl in q.get("elig", []) or q["slot"] == sl))
+    memo = {}
+
+    def go(i, used):
+        if i == len(slots):
+            return 0.0
+        key = (i, used)
+        if key in memo:
+            return memo[key]
+        best = go(i + 1, used)                     # leave the slot empty
+        for j, q in enumerate(pool):
+            if not used >> j & 1 and (slots[i] in q.get("elig", []) or q["slot"] == slots[i]):
+                best = max(best, q["points"] + go(i + 1, used | 1 << j))
+        memo[key] = best
+        return best
+
+    return round(go(0, 0), 2)
+
+
+TD_STATS = ("4", "25", "43", "101", "102")   # pass, rush, receiving, kick/punt return TDs
+
+
+def touchdowns(st):
+    """Touchdowns in an ESPN stat dict (used to spot new scores between refreshes)."""
+    return sum(int(round(st.get(k, 0) or 0)) for k in TD_STATS)
+
+
 def ordinal(n):
     if not n:
         return ""
@@ -344,6 +530,8 @@ def fetch_league():
                 "injury": p.get("injuryStatus") or e.get("injuryStatus") or "",
                 "pro_id": p.get("proTeamId"),
                 "mine": mine,
+                "elig": [s_ for s_ in (p.get("eligibleSlots") or []) if s_ not in BENCH_SLOTS],
+                "tds": touchdowns(actual_stats(e, scoring_period)),
             })
         players = sorted((p for p in starters if p["state"] == "in"), key=lambda p: -p["points"])
         return {
@@ -362,6 +550,8 @@ def fetch_league():
             "players": players,
             "starters": starters,
             "bench": bench,                 # bench (20) and IR (21): shown by scrolling the lineup
+            "issues": lineup_issues(starters, bench),
+            "best": best_lineup(starters, bench),
         }
 
     sched = base.get("settings", {}).get("scheduleSettings", {})
@@ -477,7 +667,8 @@ _BOLD_FONT = None
 def _bold_font_file():
     global _BOLD_FONT
     if _BOLD_FONT is None:
-        cands = ["C:/Windows/Fonts/segoeuib.ttf", "/System/Library/Fonts/HelveticaNeue.ttc",
+        cands = ["C:/Windows/Fonts/bahnschrift.ttf", "C:/Windows/Fonts/segoeuib.ttf",
+                 "/System/Library/Fonts/HelveticaNeue.ttc",
                  "/System/Library/Fonts/Helvetica.ttc",
                  "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"]
         _BOLD_FONT = next((c for c in cands if os.path.exists(c)), "")
@@ -508,6 +699,10 @@ def metal_text_image(text, px, metal="silver"):
         font = ImageFont.truetype(path, px * ss, index=idx)
     except Exception:
         return None
+    try:                                               # variable fonts (Bahnschrift): bold
+        font.set_variation_by_name("Bold")
+    except Exception:
+        pass
     asc, desc = font.getmetrics()
     w, h = int(font.getlength(text)) + 2 * ss, asc + desc
     mask = Image.new("L", (w, h), 0)
@@ -529,7 +724,7 @@ def metal_text_image(text, px, metal="silver"):
     return img.resize((max(1, w // ss), max(1, h // ss)), Image.LANCZOS)
 
 
-def gear_icon(size, color="#a1a1a6"):
+def gear_icon(size, color="#a3adbd"):
     """Settings cog drawn with Pillow (supersampled for smooth edges)."""
     ss = 4
     n = size * ss
@@ -657,8 +852,9 @@ SWIPE_ZONE_BOTTOM = 190   # base units: team rows + win bars swipe between match
 SWIPE_STEP = 70           # base units of horizontal drag per matchup
 MIN_SCALE, MAX_SCALE = 0.6, 2.5
 
-FONT_SIZES = {"team": 11, "title": 14, "pill": 12, "abbr": 14, "sub": 11, "score": 19, "pct": 13,
-              "label": 10, "name": 12, "small": 10, "pts": 15, "foot": 10, "slot": 9, "opp": 9}
+FONT_SIZES = {"team": 11, "title": 16, "pill": 12, "abbr": 15, "sub": 11, "score": 23, "pct": 14,
+              "label": 10, "name": 12, "small": 10, "pts": 17, "foot": 10, "slot": 9, "opp": 9,
+              "tiny": 8}
 
 
 def load_state():
@@ -727,7 +923,7 @@ class Overlay:
         self._lineup_x = None        # matchup's screen x while a panel is open on the left
         self._max_restore = None     # (scale, x, y) while fitted to the screen
 
-        self.fonts = {k: tkfont.Font(family=FONT, size=v, weight="bold")
+        self.fonts = {k: tkfont.Font(family=DISPLAY_FONT if k in DISPLAY_KEYS else FONT, size=v, weight="bold")
                       for k, v in FONT_SIZES.items()}
         self._apply_font_scale()
 
@@ -760,6 +956,10 @@ class Overlay:
         self.settings_win = None     # Settings as its own window (minimized view)
         self.full_var = tk.BooleanVar(value=bool(state.get("full", True)))   # full matchup by default
         self.hide_times_var = tk.BooleanVar(value=bool(state.get("hide_times", False)))
+        self.alerts_var = tk.BooleanVar(value=bool(state.get("td_alerts", True)))
+        self.sound_var = tk.BooleanVar(value=bool(state.get("td_sound", False)))
+        self.startup_var = tk.BooleanVar(value=startup_enabled())
+        self._td_seen, self._td_week, self._toasts = {}, None, []
         self.cache_var = tk.BooleanVar(value=CACHE_ON)
         self.opacity = float(state.get("opacity", START_OPACITY))
 
@@ -903,6 +1103,101 @@ class Overlay:
         save_state(standings_open=True)
         self.render()
 
+    def _toggle_alerts(self):
+        save_state(td_alerts=self.alerts_var.get())
+
+    def _toggle_sound(self):
+        save_state(td_sound=self.sound_var.get())
+        if self.sound_var.get():
+            play_alert_sound(self.root)              # let them hear it
+
+    def _toggle_startup(self):
+        if not set_startup(self.startup_var.get()):
+            self.startup_var.set(startup_enabled())  # couldn't change it: show the real state
+
+    # ------------------------------------------------------ touchdown alerts --
+    def _check_touchdowns(self, data):
+        """Pop up an alert when a starter in my matchup has more touchdowns than at the
+        last refresh (green: my player, red: my opponent's)."""
+        m = next((m for m in data.get("matchups", []) if m["left"].get("is_me")), None)
+        if not m:
+            return
+        if self._td_week != data.get("week"):
+            self._td_seen, self._td_week = {}, data.get("week")
+        first = not self._td_seen
+        for t in (m["left"], m["right"]):
+            for p in t["starters"]:
+                prev = self._td_seen.get(p["id"])
+                self._td_seen[p["id"]] = (p.get("tds", 0), p["points"])
+                if first or prev is None or p.get("tds", 0) <= prev[0]:
+                    continue
+                if self.alerts_var.get():
+                    self._toast(p, t.get("is_me"), p["points"] - prev[1])
+
+    def _toast(self, p, mine, gained):
+        """Small card next to the overlay for a few seconds; click to dismiss."""
+        color = GREEN if mine else RED
+        win = tk.Toplevel(self.root)
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        win.configure(bg=BORDER)
+        body = tk.Frame(win, bg=PANEL)
+        body.pack(padx=1, pady=1)
+        tk.Frame(body, bg=color, width=5).pack(side="left", fill="y")
+        box = tk.Frame(body, bg=PANEL, padx=12, pady=8)
+        box.pack(side="left")
+        tk.Label(box, text="TOUCHDOWN" + ("" if mine else " · OPPONENT"), font=(FONT, 9, "bold"),
+                 fg=color, bg=PANEL, anchor="w").pack(fill="x")
+        tk.Label(box, text=f"{p['name']}  ({p['team']})", font=(FONT, 13, "bold"), fg=WHITE, bg=PANEL,
+                 anchor="w").pack(fill="x")
+        gain = f"+{gained:.1f} pts  ·  " if gained > 0.05 else ""
+        tk.Label(box, text=f"{gain}{p['line']}", font=(FONT, 10), fg=GREY, bg=PANEL, anchor="w",
+                 width=34).pack(fill="x")
+        win.update_idletasks()
+        self._toasts = [t for t in self._toasts if t.winfo_exists()]
+        stack = sum(t.winfo_height() + 6 for t in self._toasts)
+        x = self.cv.winfo_rootx() + (self.cv.winfo_width() - win.winfo_reqwidth()) // 2
+        y = self.root.winfo_rooty() - win.winfo_reqheight() - 8 - stack
+        left, top, right, bottom = self._work_area()
+        if y < top:                                    # no room above: show it below
+            y = self.root.winfo_rooty() + self.root.winfo_height() + 8 + stack
+        win.geometry(f"+{max(left, x)}+{y}")
+        self._toasts.append(win)
+        for w in (win, body, box, *box.winfo_children()):
+            w.bind("<Button-1>", lambda e: win.destroy())
+        win.after(8000, lambda: win.winfo_exists() and win.destroy())
+        if self.sound_var.get():
+            play_alert_sound(self.root)
+
+    def _record_win(self, data):
+        """Keep a sample of my win probability every couple of minutes (or when it moves),
+        for the win-probability graph."""
+        m = next((m for m in data.get("matchups", []) if m["left"].get("is_me")), None)
+        if not m or m["left"].get("win") is None:
+            return
+        win = round(m["left"]["win"], 4)
+        h = load_state().get("winhist") or {}
+        if h.get("league") != LEAGUE_ID or h.get("week") != data.get("week"):
+            h = {"league": LEAGUE_ID, "week": data.get("week"), "pts": []}
+        pts = h["pts"]
+        now = round(time.time())
+        if pts and now - pts[-1][0] < 120 and abs(pts[-1][1] - win) < 0.005:
+            return
+        pts.append([now, win, round(m["left"]["score"], 2), round(m["right"]["score"], 2)])
+        h["pts"] = pts[-3000:]
+        save_state(winhist=h)
+        if self.panel and self.panel[0] == "winprob":
+            self.panel[1].render()
+
+    def open_winprob(self):
+        if not self.full_var.get():
+            self.full_var.set(True)
+            self._toggle_full()
+        if self.panel and self.panel[0] == "winprob":
+            self.close_panel()
+            return
+        self.open_panel("winprob", lambda host: WinProbPage(self, host=host))
+
     def _toggle_hide_times(self):
         save_state(hide_times=self.hide_times_var.get())
         self.render()
@@ -946,6 +1241,58 @@ class Overlay:
                 self._widths.clear()
             self._widths[key] = self.fonts[font].measure(text)
         return self._widths[key] / self.scale
+
+    def _stat_layout(self, line, room, proj):
+        """How to show a player's box-score line between the name edge and the points
+        column (room wide), next to the projection. Returns (top, rows, proj_dy, proj_font):
+        top = y offset of the name and points, rows = [(dy, text, font)].
+        One line if it fits (shrinking the projection, then the text, if needed);
+        otherwise two lines: the main stat group on top with the full width, the rest
+        below beside a small projection."""
+        def compact(t):
+            return t.replace(", ", " ")
+
+        def fits(t, font, width):
+            return self.measure(font, t) <= width
+
+        one = room - 6
+        for text, font, pfont in ((line, "opp", "small"), (line, "opp", "tiny"),
+                                  (compact(line), "opp", "tiny"), (compact(line), "tiny", "tiny")):
+            if fits(text, font, one - self.measure(pfont, proj)):
+                return -10, [(11, text, font)], 11, pfont
+
+        # two lines: split between stat groups, or inside the first group if it's too long
+        words = [w for g in line.split("  ·  ") for w in (g.split(", ") + ["·"])][:-1]
+        w2 = one - self.measure("tiny", proj)
+
+        best = None
+        # break between stat groups if possible (rushing / receiving), else inside one
+        cuts = [c for c in range(len(words) - 1, 0, -1) if words[c] == "·"] + \
+               [c for c in range(len(words) - 1, 0, -1) if "·" not in (words[c], words[c - 1])]
+        for cut in cuts:
+            a, b = words[:cut], words[cut:]
+            if a[-1] == "·":
+                a = a[:-1]
+            if b and b[0] == "·":
+                b = b[1:]
+            l1 = ", ".join(a).replace(", ·, ", "  ·  ")
+            l2 = ", ".join(b).replace(", ·, ", "  ·  ")
+            for f in ("opp", "tiny"):
+                for t1, t2 in ((l1, l2), (compact(l1), compact(l2))):
+                    if fits(t1, f, one) and fits(t2, f, w2):
+                        best = (t1, t2, f)
+                        break
+                if best:
+                    break
+            if best:
+                break
+        if best is None:                      # still too long: trim the second line
+            g = line.split("  ·  ")
+            t1 = self.fit("tiny", compact(g[0]), one)
+            t2 = self.fit("tiny", compact("  ·  ".join(g[1:])), w2) if len(g) > 1 else ""
+            best = (t1, t2, "tiny")
+        t1, t2, f = best
+        return -12, [(3, t1, f), (15, t2, f)], 15, "tiny"
 
     def fit(self, font, text, width):
         """Trim text with an ellipsis so it fits in width (base units)."""
@@ -1072,7 +1419,7 @@ class Overlay:
         elif settings_open:
             self.open_panel("settings", lambda host: SettingsPage(self, host=host))
         else:                       # bring an open card / standings window into the app
-            card = next((c for c in self.cards.values() if c.win.winfo_exists()), None)
+            card = next((c for c in self.cards.values() if c.win.winfo_exists() and not c.detached), None)
             st_open = self.standings is not None and self.standings.win.winfo_exists() \
                 and not self.standings.embedded
             if st_open:
@@ -1090,6 +1437,7 @@ class Overlay:
     def _render_lineup(self, me, opp, y, texts, imgs):
         """Full lineup: every starter side by side by slot (like ESPN's matchup page)."""
         mid = W // 2
+        issues = me.get("issues", {}) if me.get("is_me") else {}
         self.shapes.append(("line", (PAD, y, W - PAD, y), BORDER))
         y += 8
         rows = []
@@ -1130,26 +1478,33 @@ class Overlay:
         top = y
         if self.lineup_max:                       # slim scroll indicator on the right edge
             track = (W - 6, top + 2, W - 3, top + view_h - 2)
-            self.shapes.append(("pill", track, "#1c1c1e"))
+            self.shapes.append(("pill", track, "#19202b"))
             span, total = track[3] - track[1], sum(heights)
             th = max(24, span * view_h / total)
             ty = track[1] + (span - th) * sum(heights[:self.lineup_off]) / max(1, total - view_h)
             ty = min(ty, track[3] - th)
-            self.shapes.append(("pill", (W - 6, ty, W - 3, ty + th), "#545458"))
+            self.shapes.append(("pill", (W - 6, ty, W - 3, ty + th), "#4f5b6e"))
         cw = 22                                   # half-width of the slot column
         photo_sz = 34                             # layout slot for the photo (text positions)
         pic = 40                                  # actual photo size; extra spills into the margin
         name_w = mid - cw - 4 - 33 - PAD - photo_sz - 6
         for item in shown:
             if item[0] == "sep":                  # section header: BENCH / INJURED RESERVE
-                self.shapes.append(("rect", (PAD - 10, y + 4, W - PAD + 10, y + sh - 4), "#1c1c1e"))
+                self.shapes.append(("rect", (PAD - 10, y + 4, W - PAD + 10, y + sh - 4), "#19202b"))
                 self.shapes.append(("rect", (PAD - 10, y + 4, PAD - 7, y + sh - 4),
-                                    RED if item[1] != "BENCH" else "#636366"))
+                                    RED if item[1] != "BENCH" else "#5d697c"))
                 texts.append((PAD + 2, y + sh / 2, item[1], "label", WHITE, "w"))
+                week_done = all(p["state"] in ("post", "bye") for p in me["starters"] + me.get("bench", []))
+                if item[1] == "BENCH" and me.get("is_me") and me.get("best") and week_done:
+                    started = sum(p["points"] for p in me["starters"])
+                    extra = me["best"] - started
+                    if extra > 0.05:               # points the best lineup would have added
+                        texts.append((W - PAD, y + sh / 2, f"Best lineup {me['best']:.1f}  (+{extra:.1f})",
+                                      "label", GOLD, "e"))
                 y += sh
                 continue
             _, slot, lp, rp = item
-            self.shapes.append(("rect", (mid - cw, y, mid + cw, y + rh), "#161618"))
+            self.shapes.append(("rect", (mid - cw, y, mid + cw, y + rh), "#141922"))
             cy = y + rh // 2
             texts.append((mid, cy, SLOT_LABELS.get(slot, "?"), "slot", GREY, "center"))
             for p, left in ((lp, True), (rp, False)):
@@ -1175,20 +1530,28 @@ class Overlay:
                     x0 = ix if left else ix - pic
                     self.shapes.append(("pill", (x0, cy - pic / 2, x0 + pic, cy + pic / 2), PILL))
                 name = p["short"] if self.measure("name", p["short"]) <= name_w else p["last"]
-                texts.append((nx, cy - 10, self.fit("name", name, name_w), "name", WHITE, na))
                 if p["state"] in ("pre", "bye"):
                     sub = p["opp"] if self.hide_times_var.get() else p["game"]
                 else:
                     sub = p["line"]
-                texts.append((nx, cy + 11, self.fit("opp", sub, name_w), "opp", GREY, na))
-                if p["state"] in ("pre", "bye"):
-                    texts.append((px, cy - 10, "-", "pts", GREY, pa))
-                else:
-                    pcol = points_color(p)
-                    texts.append((px, cy - 10, f"{p['points']:.1f}", "pts", pcol, pa))
+                sub_col = GREY
+                note = issues.get(p["id"]) if slot not in BENCH_SLOTS else None
+                if note:                           # lineup warning / better bench option
+                    sub, sub_col = note
                 # live: on-pace projection; final: back to the pregame projection
-                shown = p["pregame"] if p["state"] == "post" else p["proj"]
-                texts.append((px, cy + 11, f"{shown:.1f}", "small", GREY, pa))
+                proj = f"{(p['pregame'] if p['state'] == 'post' else p['proj']):.1f}"
+                if p["state"] in ("pre", "bye") or note:
+                    head_dy, lines, proj_dy, proj_font = -10, [(11, self.fit("opp", sub, name_w), "opp")], 11, "small"
+                else:                              # box score: use all the room it needs
+                    head_dy, lines, proj_dy, proj_font = self._stat_layout(sub, abs(px - nx), proj)
+                texts.append((nx, cy + head_dy, self.fit("name", name, name_w), "name", WHITE, na))
+                for dy, text, font in lines:
+                    texts.append((nx, cy + dy, text, font, sub_col, na))
+                if p["state"] in ("pre", "bye"):
+                    texts.append((px, cy + head_dy, "-", "pts", GREY, pa))
+                else:
+                    texts.append((px, cy + head_dy, f"{p['points']:.1f}", "pts", points_color(p), pa))
+                texts.append((px, cy + proj_dy, proj, proj_font, GREY, pa))
             y += rh
             self.shapes.append(("line", (PAD, y, mid - cw, y), BORDER))
             self.shapes.append(("line", (mid + cw, y, W - PAD, y), BORDER))
@@ -1426,10 +1789,40 @@ class Overlay:
         y = min(self.root.winfo_y(), bottom - self.root.winfo_reqheight())
         self.root.geometry(f"+{max(left, x)}+{max(top, y)}")
 
+    def detach_card(self, p, off, tab="Game Logs"):
+        """The card's header was dragged away from the app: close the panel and open the
+        player in a window of its own, following the mouse until the button is let go."""
+        if not (self.panel and self.panel[0] == "card"):
+            return
+        self.close_panel()
+        px, py = self.root.winfo_pointerxy()
+        for c in list(self.cards.values()):
+            if c.win.winfo_exists():
+                c.win.destroy()
+        self.cards.clear()
+        card = PlayerCard(self, p, detached=(px - off[0], py - off[1]))
+        self.cards[p["id"]] = card
+        if tab != "Game Logs" and tab in card.pages and card.mode == "std":
+            card.show_tab(tab)
+
+        def follow():
+            if not card.win.winfo_exists():
+                return
+            mx, my = self.root.winfo_pointerxy()
+            x, y = mx - off[0], my - off[1]
+            if left_button_down():
+                card.win.geometry(f"+{x}+{y}")
+                self.root.after(15, follow)
+            else:                                  # dropped: fit the monitor it landed on
+                card.place_detached(x, y)
+        follow()
+
     def open_player(self, p):
         """Open a player card: inside the main window when the full matchup is shown,
-        as its own window when minimized. An open card is reused for the new player."""
-        if self.full_var.get():
+        as its own window when minimized (or when a card was pulled out of the app).
+        An open card is reused for the new player."""
+        pulled_out = any(c.detached and c.win.winfo_exists() for c in self.cards.values())
+        if self.full_var.get() and not pulled_out:
             if self.panel and self.panel[0] == "card":
                 card = self.panel[1]
                 if card.p["id"] != p["id"]:
@@ -1473,6 +1866,17 @@ class Overlay:
                         self.mode = None
                         self.root.destroy()
                         return
+                    elif delta == "winprob":
+                        self.mode = None
+                        self.open_winprob()
+                        return
+                    elif delta == "ticker":
+                        g = self._ticker_game()
+                        if g and g.get("link"):
+                            import webbrowser
+                            webbrowser.open(g["link"])
+                        self.mode = None
+                        return
                     elif delta == "settings":
                         self.mode = None
                         self.toggle_settings()
@@ -1512,7 +1916,7 @@ class Overlay:
     # ----------------------------------------------------------- timers --
     def _tick(self):
         self.refresh()
-        self.root.after(REFRESH_SECONDS * 1000, self._tick)
+        self.root.after(refresh_delay() * 1000, self._tick)
 
     def _clock(self):
         if self._foot_pos:
@@ -1524,11 +1928,26 @@ class Overlay:
     def _ticker_games(self):
         """Footer ticker: only the live games while any are on; otherwise every game of the
         week (upcoming kickoffs first, then finals)."""
-        live = sorted((g for g in NFL_SCORES if g["state"] == "in"), key=lambda g: g["date"])
+        mine = self._matchup_teams()
+        # games with a player from the matchup on screen come first
+        live = sorted((g for g in NFL_SCORES if g["state"] == "in"),
+                      key=lambda g: (not (g.get("ids", set()) & mine), g["date"]))
         if live:
             return live
         rank = {"pre": 0, "post": 1}
         return sorted(NFL_SCORES, key=lambda g: (rank.get(g["state"], 2), g["date"]))
+
+    def _matchup_teams(self):
+        """NFL team ids of every starter in the matchup on screen."""
+        d = self.last
+        if not d or not d.get("matchups"):
+            return set()
+        m = d["matchups"][self.index % len(d["matchups"])]
+        return {p.get("pro_id") for t in (m["left"], m["right"]) for p in t["starters"]}
+
+    def _ticker_game(self):
+        games = self._ticker_games()
+        return games[(int(time.time()) // self.TICKER_SECONDS) % len(games)] if games else None
 
     def _foot_text(self):
         """Footer, bottom left: a rotating NFL scoreboard (score + time left);
@@ -1545,7 +1964,7 @@ class Overlay:
 
     def _foot_parts(self):
         """The footer as (text, color) pieces: team abbreviations in team colors."""
-        self._foot_optional = 0
+        self._foot_optional = []          # sizes of the trailing groups that can be dropped
         if self.error and self.updated:
             return [("Connection issue, retrying...", GREY)]
         games = self._ticker_games()
@@ -1558,11 +1977,18 @@ class Overlay:
         if g["state"] == "pre":
             return away + [(" @ ", rest)] + home + [(f"   {g['when']}", rest)]
         parts = away + [(f" {g['as']}  ", rest)] + home + [(f" {g['hs']}   {g['when']}", rest)]
-        self._foot_optional = (1 if g.get("down") else 0) + (1 if g.get("down") and g.get("spot") else 0)
-        if g.get("down"):                       # e.g. "2nd & 7" in the color of the team with the ball
-            parts.append((f"   {g['down']}", g.get("dc", WHITE)))
-            if g.get("spot"):
-                parts.append((f"  {g['spot']}", WHITE))
+        if g.get("down"):                       # e.g. "2nd & 7": the down in the color of the
+            down, _, dist = g["down"].partition(" & ")   # team with the ball, the numbers white
+            group = [(f"   {down} & " if dist else f"   {down}", g.get("dc", WHITE))]
+            if dist:
+                group.append((dist, WHITE))
+            parts += group
+            self._foot_optional.append(len(group))
+            if g.get("spot"):                   # ball spot: "KC 14", side red inside the red zone
+                side, _, yard = g["spot"].rpartition(" ")
+                group = [(f"  {side} " if side else "  ", RED if g.get("rz") else WHITE), (yard, WHITE)]
+                parts += group
+                self._foot_optional.append(len(group))
         return parts
 
     def _draw_foot(self):
@@ -1578,9 +2004,9 @@ class Overlay:
             return sum(logo_w if isinstance(t, tuple) else f.measure(t) for t, _ in ps)
 
         room = (W - PAD - 8 - 32 - 18) * self.scale - x      # stop short of the trophy
-        optional = getattr(self, "_foot_optional", 0)      # trailing down / ball spot
+        optional = list(getattr(self, "_foot_optional", []))   # trailing down / ball spot
         while optional and width(parts) > room:
-            parts, optional = parts[:-1], optional - 1      # drop the spot, then the down
+            parts = parts[:-optional.pop()]                 # drop the spot, then the down
         for text, color in parts:
             if isinstance(text, tuple):              # team logo right before the abbreviation
                 size = 16
@@ -1621,6 +2047,8 @@ class Overlay:
         self.busy = False
         if data:
             self.last, self.error, self.updated = data, None, time.time()
+            self._check_touchdowns(data)
+            self._record_win(data)
             self._prefetch_images(data)
             self._prefetch(data)
             if self.standings and self.standings.win.winfo_exists():
@@ -1705,6 +2133,18 @@ class Overlay:
     def team_logo(self, t):
         return self.image(t.get("logo"), 54, load_any_image)
 
+    def retry_login_images(self):
+        """After signing in: forget custom logos that failed without the sign-in, so
+        the next draw downloads them again."""
+        for url in [u for u, raw in self.raw.items() if raw is None and u.startswith(LOGIN_IMAGE_HOST)]:
+            self.raw.pop(url, None)
+            self.masters.pop(url, None)
+            for key in [k for k in self.photos if k[0] == url]:
+                self.photos.pop(key, None)
+        if self.last:
+            self._prefetch_images(self.last)
+        self.render()
+
     @staticmethod
     def photo_url(p):
         if p["pos"] == "D/ST" or p["id"] < 0:
@@ -1783,7 +2223,7 @@ class Overlay:
         key = ("ftrophy", on, round(20 * self.scale))
         if key not in self.photos:
             self.photos[key] = ImageTk.PhotoImage(
-                shiny_trophy_icon(key[2], "gold") if on else trophy_icon(key[2], "#a1a1a6", "#6e6e73"))
+                shiny_trophy_icon(key[2], "gold") if on else trophy_icon(key[2], "#a3adbd", "#6b778a"))
         return self.photos[key]
 
     def gear_icon(self):
@@ -1937,6 +2377,9 @@ class Overlay:
                 self.shapes.append(("pill", (min(r2 - 2 * bh, r2 - (r2 - r1) * owin), by - bh,
                                              r2, by + bh), RED if owin < LOW_WIN else GREEN))
 
+            if me.get("is_me"):                 # click the odds: how they moved this week
+                self.hits.append((PAD - 6, by - 14, W - PAD + 6, by + 14, "winprob"))
+
             # full lineup (right-click > Full lineup) or just players in live games
             y = 196
             if self.full_var.get():
@@ -1969,6 +2412,8 @@ class Overlay:
             h = y + 40
             fy = h - 24
             texts.append((PAD, fy, "__FOOT__", "foot", GREY, "w"))
+            # the game tracker opens the shown game on ESPN
+            self.hits.append((PAD - 6, fy - 12, W - PAD - 60, fy + 12, "ticker"))
 
             # (matchups are switched by dragging the matchup band or the mouse wheel)
             gx = W - PAD - 8                        # settings gear, bottom right
@@ -2004,32 +2449,13 @@ class Overlay:
     def _work_area(self):
         """(left, top, right, bottom) of the usable area of the monitor the overlay is on."""
         if not IS_WIN:
-            sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-            # leave room for the macOS menu bar and Dock
-            return (0, 30, sw, sh - 80) if IS_MAC else (0, 0, sw, sh)
+            return work_area_at(self.root, 0, 0)
         try:
-            class RECT(ctypes.Structure):
-                _fields_ = [("l", ctypes.c_long), ("t", ctypes.c_long),
-                            ("r", ctypes.c_long), ("b", ctypes.c_long)]
-
-            class MONITORINFO(ctypes.Structure):
-                _fields_ = [("cbSize", ctypes.c_ulong), ("rcMonitor", RECT),
-                            ("rcWork", RECT), ("dwFlags", ctypes.c_ulong)]
-
-            user32 = ctypes.windll.user32
-            from ctypes import wintypes
             # the monitor under the matchup itself, so a panel can't drag the "screen"
             # over to the next monitor
             lx = self._lineup_x if (self.panel and self.panel_side == "left"
                                     and self._lineup_x is not None) else self.cv.winfo_rootx()
-            pt = wintypes.POINT(lx + self.cv.winfo_width() // 2,
-                                self.cv.winfo_rooty() + 30)
-            user32.MonitorFromPoint.restype = ctypes.c_void_p
-            mon = user32.MonitorFromPoint(pt, 2)              # nearest monitor
-            mi = MONITORINFO(); mi.cbSize = ctypes.sizeof(MONITORINFO)
-            user32.GetMonitorInfoW(ctypes.c_void_p(mon), ctypes.byref(mi))
-            w = mi.rcWork
-            return w.l, w.t, w.r, w.b
+            return work_area_at(self.root, lx + self.cv.winfo_width() // 2, self.cv.winfo_rooty() + 30)
         except Exception:
             return 0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight()
 
@@ -2094,9 +2520,9 @@ INJURY_LABELS = {"ACTIVE": ("Active", GREEN), "NORMAL": ("Active", GREEN),
                  "SUSPENSION": ("Suspended", RED), "DAY_TO_DAY": ("Day-to-day", "#ffd60a")}
 
 # cell colours (FantasyPros-style)
-C_GOOD, C_BAD, C_MID, C_EMPTY = "#14532d", "#8b3434", "#3a3a3c", "#262628"
-CARD_BG, HEAD_BG = "#111113", "#1c1c1e"
-EMPTY_EDGE = "#2c2c2e"   # outline of an empty game-log bubble (fill = card background)
+C_GOOD, C_BAD, C_MID, C_EMPTY = "#14532d", "#8b3434", "#364150", "#232b37"
+CARD_BG, HEAD_BG = "#0f131a", "#19202b"
+EMPTY_EDGE = "#2a3340"   # outline of an empty game-log bubble (fill = card background)
 
 _cache = {}     # shared across cards: positional ratings, weekly ranks
 _cache_t = {}   # when each _cache entry was fetched
@@ -2116,8 +2542,7 @@ def fantasy_get(season, path, view, flt=None):
     if flt:
         headers["x-fantasy-filter"] = json.dumps(flt)
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=15, context=SSL_CTX) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    return json.loads(fetch_bytes(req, 15).decode("utf-8"))
 
 
 def defense_ranks():
@@ -2242,8 +2667,7 @@ def fetch_week_projections(pid, season, weeks):
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0",
                                                    "x-fantasy-filter": json.dumps(flt)})
         try:
-            with urllib.request.urlopen(req, timeout=15, context=SSL_CTX) as resp:
-                pl = json.loads(resp.read().decode("utf-8"))["players"][0]["player"]
+            pl = json.loads(fetch_bytes(req, 15).decode("utf-8"))["players"][0]["player"]
         except Exception:
             return wk, None
         for st in pl.get("stats", []):
@@ -2293,8 +2717,7 @@ def fetch_season_teams(season):
         headers["Cookie"] = cookie
     req = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=15, context=SSL_CTX) as resp:
-            d = json.loads(resp.read().decode("utf-8"))
+        d = json.loads(fetch_bytes(req, 15).decode("utf-8"))
     except urllib.error.HTTPError as e:
         if e.code in (401, 403, 404):
             raise NeedsLogin(season)
@@ -2819,6 +3242,44 @@ def blank_week(wk, fp, rows, pos):
 CARD_W, CARD_H = 618, 930          # player card size (fixed)
 FIT_SIZE = 0.75                    # fit-screen view uses this share of the screen
 PANEL_BAR_H = 32                   # title bar of a panel inside the main window
+FULL_LOG_H = 34 + 22 + 18 * 39 + 10    # game log table with all 18 weeks, at full size (px)
+
+
+def work_area_at(root, x, y):
+    """(left, top, right, bottom) of the usable area of the monitor nearest (x, y)."""
+    if not IS_WIN:
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        # leave room for the macOS menu bar and Dock
+        return (0, 30, sw, sh - 80) if IS_MAC else (0, 0, sw, sh)
+    try:
+        class RECT(ctypes.Structure):
+            _fields_ = [("l", ctypes.c_long), ("t", ctypes.c_long),
+                        ("r", ctypes.c_long), ("b", ctypes.c_long)]
+
+        class MONITORINFO(ctypes.Structure):
+            _fields_ = [("cbSize", ctypes.c_ulong), ("rcMonitor", RECT),
+                        ("rcWork", RECT), ("dwFlags", ctypes.c_ulong)]
+
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        user32.MonitorFromPoint.restype = ctypes.c_void_p
+        mon = user32.MonitorFromPoint(wintypes.POINT(int(x), int(y)), 2)   # nearest monitor
+        mi = MONITORINFO(); mi.cbSize = ctypes.sizeof(MONITORINFO)
+        user32.GetMonitorInfoW(ctypes.c_void_p(mon), ctypes.byref(mi))
+        w = mi.rcWork
+        return w.l, w.t, w.r, w.b
+    except Exception:
+        return 0, 0, root.winfo_screenwidth(), root.winfo_screenheight() - 48
+
+
+def left_button_down():
+    """Is the left mouse button held right now? (Windows; elsewhere: unknown -> False)"""
+    if not IS_WIN:
+        return False
+    try:
+        return bool(ctypes.windll.user32.GetAsyncKeyState(0x01) & 0x8000)
+    except Exception:
+        return False
 # fixed header layout: the same sizes for every player, only the content changes
 HEAD_FONTS = {"pill": (9, "bold"), "inj": (11, "bold"), "name": (19, "bold"), "sub": (10, "bold"),
               "clabel": (9, "bold"), "cval": (15, "bold"), "star": (11, "normal"), "rank": (9, "bold")}
@@ -2844,8 +3305,13 @@ class PlayerCard:
     """Expanded player view (FantasyPros-style): header with key numbers, then tabs for a
     colour-coded game log (with season picker) and the latest news/injury notes."""
 
-    def __init__(self, overlay, p, geom=None, host=None):
+    def __init__(self, overlay, p, geom=None, host=None, detached=None):
         self.ov, self.p = overlay, p
+        # detached = (x, y): pulled out of the app by its header; its own window, sized
+        # so the whole season (all 18 weeks) shows without scrolling
+        self.detached = detached is not None and host is None
+        self._win_w = CARD_W
+        self._drag0 = None
         self.cache = {}
         self._gen = 0                  # bumps on every player switch; stale replies are dropped
         self.week = (overlay.last or {}).get("week", 1)
@@ -2891,7 +3357,7 @@ class PlayerCard:
         self.hfont = {n: tkfont.Font(root=win, family=FONT, size=sz, weight=wt)
                       for n, (sz, wt) in HEAD_FONTS.items()}
         head = self.head = tk.Frame(win, bg=HEAD_BG, highlightthickness=1,
-                                    highlightbackground="#3a3a3c", height=HEAD_H)
+                                    highlightbackground="#364150", height=HEAD_H)
         head.pack(fill="x", padx=14, pady=(14, 8))
         head.pack_propagate(False)
         if self.embedded:              # close button in the header's top-right corner
@@ -2928,7 +3394,7 @@ class PlayerCard:
         self._logo_reserve = round(self.info_w - (self._logo_xy[0] - 12 - TEAM_LOGO / 2) + 8)
         self.subline = tk.Label(info, text="", font=self.hfont["sub"], fg=WHITE, bg=HEAD_BG)
         self.subline.pack(anchor="w")
-        self.chips = tk.Frame(info, bg="#232325", highlightthickness=1, highlightbackground="#48484a",
+        self.chips = tk.Frame(info, bg="#1d2430", highlightthickness=1, highlightbackground="#445063",
                               height=CHIP_H)
         self.chips.pack(fill="x", side="bottom")
         self.chips.grid_propagate(False)
@@ -3020,12 +3486,56 @@ class PlayerCard:
         self.ref_cv_h = CARD_H - used       # table is always drawn at the full-card size (scrolls if needed)
         self.page_w = CARD_W - 28
         self._size_to(h)
+        if self.detached:
+            self.place_detached(*detached)
         if self.embedded:
             self._x_btn.place(relx=1.0, x=-4, y=2, anchor="ne")
             self._x_btn.lift()
+            self._drag_tag = f"CardDrag{id(self)}"          # drag the header out: own window
+            win.bind_class(self._drag_tag, "<ButtonPress-1>", self._drag_start)
+            win.bind_class(self._drag_tag, "<B1-Motion>", self._drag_move)
+            self._tag_drag(self.head)
         self.set_player(p)
         if not self.embedded:
             win.deiconify()
+
+    # ------------------------------------------------- pull out of the app --
+    def _tag_drag(self, w):
+        """The header (and everything on it but ✕) starts a pull-out drag."""
+        if not self.embedded or w is getattr(self, "_x_btn", None):
+            return
+        tags = w.bindtags()
+        if self._drag_tag not in tags:
+            w.bindtags((self._drag_tag,) + tags)
+        for c in w.winfo_children():
+            self._tag_drag(c)
+
+    def _drag_start(self, e):
+        self._drag0 = (e.x_root, e.y_root,
+                       e.x_root - self.win.winfo_rootx(), e.y_root - self.win.winfo_rooty())
+
+    def _drag_move(self, e):
+        d = self._drag0
+        if not d or abs(e.x_root - d[0]) + abs(e.y_root - d[1]) < 24:
+            return
+        self._drag0 = None
+        p, tab, off = self.p, getattr(self, "tab", "Game Logs"), (d[2], d[3])
+        self.ov.root.after_idle(lambda: self.ov.detach_card(p, off, tab))
+
+    def place_detached(self, x, y):
+        """Size this pulled-out card to show every week of the game log, on the monitor
+        it's on (shorter monitor: as tall as it allows, rows shrink to fit), and keep it
+        fully on that monitor."""
+        left, top, right, bottom = work_area_at(self.win, x + self._win_w // 2, y + 40)
+        h = min(self._used + FULL_LOG_H, bottom - top - 8)
+        x = max(left, min(x, right - self._win_w))
+        y = max(top, min(y, bottom - h))
+        changed = abs(h - getattr(self, "win_h", 0)) >= 3
+        if changed:
+            self._size_to(h)
+        self.win.geometry(f"{self._win_w}x{h}+{x}+{y}")
+        if changed and self._shown:
+            self._show(*self._shown)
 
     def _size_to(self, h):
         self.cv_w, self.cv_h = CARD_W - 18 - 27, h - self._used
@@ -3159,6 +3669,7 @@ class PlayerCard:
             self.season_box.configure(width=7)
             self.season_box.pack(side="right")
             width = CARD_W
+        self._win_w = width
         self.show_tab("Game Logs")
         if self.embedded:
             self.win.configure(width=width, height=self.win_h)
@@ -3230,7 +3741,7 @@ class PlayerCard:
     # -------------------------------------------------------- bio / depth --
     def _section(self, cv, y, title, w):
         """Section card: returns (top y, header bottom y); the box is closed by _close."""
-        box = cv.create_rectangle(0, y, w, y + 10, fill=HEAD_BG, outline="#2c2c2e")
+        box = cv.create_rectangle(0, y, w, y + 10, fill=HEAD_BG, outline="#2a3340")
         cv.create_text(16, y + 22, text=title, anchor="w", fill=WHITE, font=(FONT, 13, "bold"))
         cv.create_line(16, y + 42, w - 16, y + 42, fill="#38383a")
         return box, y + 50
@@ -3331,7 +3842,7 @@ class PlayerCard:
                                font=(FONT, 9, "bold"))
             y += 28
             for pos, people in rows:
-                cv.create_line(0, y, w, y, fill="#2c2c2e")
+                cv.create_line(0, y, w, y, fill="#2a3340")
                 cv.create_text(12, y + 19, text=pos, anchor="w", fill=GREY, font=(FONT, 10))
                 for i in range(3):
                     x = pos_w + i * col_w
@@ -3359,10 +3870,10 @@ class PlayerCard:
     def _chips(self, items):
         for w in self.chips.winfo_children():
             w.destroy()
-        bg = "#232325"
+        bg = "#1d2430"
         for i, (label, value) in enumerate(items):
             if i:
-                tk.Frame(self.chips, bg="#48484a", width=1).grid(row=0, column=i * 2 - 1, sticky="ns", pady=8)
+                tk.Frame(self.chips, bg="#445063", width=1).grid(row=0, column=i * 2 - 1, sticky="ns", pady=8)
             cell = tk.Frame(self.chips, bg=bg)
             cell.grid(row=0, column=i * 2, sticky="nsew")
             c = tk.Frame(cell, bg=bg)
@@ -3373,11 +3884,13 @@ class PlayerCard:
                 row = tk.Frame(c, bg=bg)
                 row.pack()
                 for n in range(5):                  # one label per star: even spacing
-                    tk.Label(row, text="★", font=self.hfont["star"], fg=col if n < stars else "#48484a",
+                    tk.Label(row, text="★", font=self.hfont["star"], fg=col if n < stars else "#445063",
                              bg=bg, padx=1, pady=0, bd=0, highlightthickness=0).pack(side="left")
                 tk.Label(c, text=rank_txt, font=self.hfont["rank"], fg=WHITE, bg=bg).pack()
             else:
                 tk.Label(c, text=value, font=self.hfont["cval"], fg=WHITE, bg=bg).pack()
+        if self.embedded:
+            self._tag_drag(self.chips)
 
     def _set_photo(self, raw):
         """Fit the photo into the fixed photo box (same size for every player)."""
@@ -3535,8 +4048,24 @@ class PlayerCard:
         self.grid.delete("all")
         self.grid.create_text(10, 20, text=msg, anchor="w", fill=GREY, font=(FONT, 11, "bold"))
 
+    def _week_scroll(self, season, weeks, total, step, top):
+        """Scroll fraction that brings this week's row into view (with the next week
+        showing below it): only for the current season, and 0 when everything fits."""
+        if str(season) != str(SEASON) or self.week not in weeks:
+            return 0
+        view = self.grid.winfo_height()
+        view = view if view > 1 else self.cv_h
+        if total <= view:
+            return 0
+        bottom = top + (weeks.index(self.week) + 2) * step       # end of the next week's row
+        return max(0, min(bottom - view, total - view)) / total
+
     def _show(self, season, d):
         cv = self.grid
+        # a redraw of the same season (window resized, data refreshed) keeps the scroll;
+        # a newly shown season starts with the current week in view
+        redraw = self._shown is not None and self._shown[0] == season
+        kept = cv.yview()[0]
         cv.delete("all")
         self._shown = (season, d)
         self._redraw_job = None
@@ -3616,6 +4145,8 @@ class PlayerCard:
         base_w = xs[-1] + layout[-1][1]
         base_h = y + 22 + max(1, len(weeks)) * (ch + gap) + 10
         aw, ah = self.cv_w, max(self.cv_h, getattr(self, "ref_cv_h", self.cv_h))
+        if self.detached:                     # pulled out: every week fits, no scrolling
+            ah = self.cv_h
         if self._fitted and aw > 20 and ah > 20:
             ref_h = y + 22 + max(18, len(weeks)) * (ch + gap) + 10
             kx, ky = max(0.1, aw / base_w), max(0.1, ah / max(base_h, ref_h))
@@ -3638,7 +4169,7 @@ class PlayerCard:
             cv.create_text(x + wdt / 2, y, text=h, fill=GREY, font=(FONT, F(10), "bold"))
         y += 22
 
-        edge = {C_GOOD: "#22863f", C_BAD: "#b34848", C_MID: "#535356", C_EMPTY: "#333336"}
+        edge = {C_GOOD: "#22863f", C_BAD: "#b34848", C_MID: "#4c586b", C_EMPTY: "#303a48"}
 
         def cell(x, w, text, bg, fg=WHITE, bold=True):
             if bg:
@@ -3698,7 +4229,8 @@ class PlayerCard:
         if kx != 1.0 or ky != 1.0:
             cv.scale("all", 0, 0, kx, ky)
         cv.configure(scrollregion=(0, 0, base_w * kx, base_h * ky))
-        cv.yview_moveto(0)
+        cv.yview_moveto(kept if redraw else self._week_scroll(season, weeks, base_h * ky,
+                                                               (ch + gap) * ky, 56 * ky))
         if not self._fitted:
             self.win.after_idle(lambda: self._fit(base_w, base_h))
 
@@ -3737,7 +4269,7 @@ def switch_image(on, w=46, h=26):
     img = Image.new("RGBA", (w * ss, h * ss), (0, 0, 0, 0))
     g = ImageDraw.Draw(img)
     g.rounded_rectangle((0, 0, w * ss - 1, h * ss - 1), radius=h * ss // 2,
-                        fill=hex_rgb(GREEN if on else "#48484a"))
+                        fill=hex_rgb(GREEN if on else "#445063"))
     r = (h - 6) * ss // 2
     cx = (w - h // 2) * ss if on else h * ss // 2
     g.ellipse((cx - r, h * ss // 2 - r, cx + r, h * ss // 2 + r), fill=(255, 255, 255))
@@ -3747,7 +4279,7 @@ def switch_image(on, w=46, h=26):
 class SettingsPage:
     """The Settings page: a side panel in the full view, its own window when minimized."""
     WIDTH = 440
-    ROW_BG, ROW_HOVER, SEP = "#1c1c1e", "#242426", "#2c2c2e"
+    ROW_BG, ROW_HOVER, SEP = "#19202b", "#222a36", "#2a3340"
 
     def __init__(self, overlay, host=None):
         self.ov = overlay
@@ -3764,8 +4296,12 @@ class SettingsPage:
             win.protocol("WM_DELETE_WINDOW", overlay.toggle_settings)
             win.bind("<Escape>", lambda e: overlay.toggle_settings())
         self._imgs = {on: ImageTk.PhotoImage(switch_image(on), master=win) for on in (True, False)}
-        body = tk.Frame(win, bg=CARD_BG, width=self.WIDTH)
-        body.pack(fill="both", expand=True, padx=18, pady=(4, 14))
+        # the rows live on a canvas so the page can scroll when it's taller than the matchup
+        self.scroller = tk.Canvas(win, bg=CARD_BG, highlightthickness=0, width=self.WIDTH + 36,
+                                  yscrollincrement=24)
+        self.scroller.pack(fill="both", expand=True)
+        body = tk.Frame(self.scroller, bg=CARD_BG, width=self.WIDTH)
+        self.scroller.create_window(18, 4, window=body, anchor="nw", width=self.WIDTH)
         self.body = body
 
         self.section("DISPLAY")
@@ -3783,6 +4319,18 @@ class SettingsPage:
         self.sep(g)
         self.button_row(g, "Window size", "", "Reset",
                         lambda: overlay._max_restore is None and overlay._set_scale(1.0, final=True))
+
+        self.section("NOTIFICATIONS")
+        g = self.group()
+        self.toggle_row(g, "Touchdown alerts",
+                        "A pop-up when a player in your matchup scores a touchdown.",
+                        overlay.alerts_var, overlay._toggle_alerts)
+        self.sep(g)
+        self.toggle_row(g, "Alert sound", "", overlay.sound_var, overlay._toggle_sound)
+        if IS_WIN:
+            self.sep(g)
+            self.toggle_row(g, "Start with Windows", "Open the overlay when you sign in.",
+                            overlay.startup_var, overlay._toggle_startup)
 
         self.section("DATA")
         g = self.group()
@@ -3806,6 +4354,9 @@ class SettingsPage:
         close.bind("<Button-1>", lambda e: overlay.root.destroy())
         close.bind("<Enter>", lambda e: close.configure(bg=self.ROW_HOVER))
         close.bind("<Leave>", lambda e: close.configure(bg=self.ROW_BG))
+        tk.Frame(body, bg=CARD_BG, height=14).pack(fill="x")
+        self.fit_height()
+        self._bind_wheel(win)
 
         if not self.embedded:
             win.update_idletasks()
@@ -3814,6 +4365,29 @@ class SettingsPage:
                 x = overlay.root.winfo_x() + overlay.root.winfo_width() + 12
             win.geometry(f"+{max(0, x)}+{overlay.root.winfo_y()}")
             win.deiconify()
+
+    # --------------------------------------------------------- scrolling --
+    def fit_height(self):
+        """As tall as the content, but no taller than the matchup (then it scrolls)."""
+        self.body.update_idletasks()
+        need = self.body.winfo_reqheight() + 4
+        if self.embedded:
+            avail = max(300, self.ov.cv.winfo_reqheight() - PANEL_BAR_H - 1)
+        else:
+            avail = max(400, self.ov._work_area()[3] - self.ov._work_area()[1] - 80)
+        self.scroller.configure(height=min(need, avail), scrollregion=(0, 0, self.WIDTH + 36, need))
+
+    def _bind_wheel(self, w):
+        w.bind("<MouseWheel>", self._wheel, add="+")
+        w.bind("<Button-4>", lambda e: self.scroller.yview_scroll(-2, "units"), add="+")
+        w.bind("<Button-5>", lambda e: self.scroller.yview_scroll(2, "units"), add="+")
+        for c in w.winfo_children():
+            self._bind_wheel(c)
+
+    def _wheel(self, e):
+        if self.scroller.yview() != (0.0, 1.0):
+            self.scroller.yview_scroll(-1 if e.delta > 0 else 1, "units")
+        return "break"
 
     # --------------------------------------------------------- building --
     def section(self, text):
@@ -3862,7 +4436,7 @@ class SettingsPage:
                      cursor="hand2")
         b.pack(side="right", padx=14)
         b.bind("<Button-1>", lambda e: command())
-        b.bind("<Enter>", lambda e: b.configure(bg="#48484a"))
+        b.bind("<Enter>", lambda e: b.configure(bg="#445063"))
         b.bind("<Leave>", lambda e: b.configure(bg=PILL))
         return row
 
@@ -3889,7 +4463,7 @@ class SettingsPage:
         def draw():
             sl.delete("all")
             x = lo + (var.get() - 40) / 60 * (hi - lo)
-            sl.create_line(lo, ch / 2, hi, ch / 2, fill="#48484a", width=4, capstyle="round")
+            sl.create_line(lo, ch / 2, hi, ch / 2, fill="#445063", width=4, capstyle="round")
             sl.create_line(lo, ch / 2, x, ch / 2, fill=GREEN, width=4, capstyle="round")
             sl.create_oval(x - r, ch / 2 - r, x + r, ch / 2 + r, fill=WHITE, outline="")
 
@@ -3922,6 +4496,105 @@ class SettingsPage:
         if not self.league_row.sub_lbl.winfo_ismapped():
             self.league_row.sub_lbl.pack(fill="x", pady=(1, 0))
 
+
+
+class WinProbPage:
+    """How my win probability moved this week (sampled by the overlay while it runs:
+    ESPN only gives the current number)."""
+    WIDTH, HEIGHT = 420, 300
+
+    def __init__(self, overlay, host=None):
+        self.ov = overlay
+        self.embedded = host is not None
+        if self.embedded:
+            win = self.win = tk.Frame(host, bg=CARD_BG)
+            overlay.panel_title("Win Probability")
+        else:
+            win = self.win = tk.Toplevel(overlay.root)
+            win.title("Win Probability - Fantasy Overlay")
+            win.configure(bg=CARD_BG)
+            win.attributes("-topmost", overlay.on_top_var.get())
+            win.resizable(False, False)
+            win.bind("<Escape>", lambda e: win.destroy())
+        self.cv = tk.Canvas(win, bg=CARD_BG, highlightthickness=0, width=self.WIDTH, height=self.HEIGHT + 120)
+        self.cv.pack(padx=18, pady=(10, 14), anchor="nw")
+        self.cv.bind("<Motion>", self._hover)
+        self.cv.bind("<Leave>", lambda e: self.cv.delete("tip"))
+        self.render()
+
+    def render(self):
+        cv, Wd = self.cv, self.WIDTH
+        cv.delete("all")
+        pts = win_history(self.ov)
+        d = self.ov.last or {}
+        m = next((m for m in d.get("matchups", []) if m["left"].get("is_me")), None)
+        if m:
+            me, opp = m["left"], m["right"]
+            cur = me["win"] if me["win"] is not None else 0.5
+            cv.create_text(4, 22, text=f"{cur * 100:.0f}%", anchor="w", fill=GREEN if cur >= 0.5 else RED,
+                           font=(FONT, 26, "bold"))
+            cv.create_text(92, 16, text=f"{me['name']} to win", anchor="w", fill=WHITE, font=(FONT, 11, "bold"))
+            cv.create_text(92, 34, text=f"vs {opp['name']}  ·  {me['score']:.1f} – {opp['score']:.1f}",
+                           anchor="w", fill=GREY, font=(FONT, 10))
+        top, bot, x0, x1 = 64, 64 + self.HEIGHT - 70, 38, Wd - 8
+        self._geom = (top, bot, x0, x1, pts)
+        for v in (0, 0.25, 0.5, 0.75, 1.0):              # grid: 0..100%
+            y = bot - (bot - top) * v
+            cv.create_line(x0, y, x1, y, fill="#364150" if v == 0.5 else "#1d2430",
+                           dash=(3, 3) if v == 0.5 else None)
+            cv.create_text(x0 - 6, y, text=f"{int(v * 100)}%", anchor="e", fill=GREY, font=(FONT, 9))
+        if len(pts) < 2:
+            cv.create_text((x0 + x1) / 2, (top + bot) / 2, text="Collecting data...\nThe graph fills in "
+                           "while the overlay is open.", fill=GREY, font=(FONT, 10, "bold"), justify="center")
+        else:
+            t0, t1 = pts[0][0], max(pts[-1][0], pts[0][0] + 1)
+            xy = [(x0 + (x1 - x0) * (t - t0) / (t1 - t0), bot - (bot - top) * w) for t, w, *_ in pts]
+            # shaded area relative to 50%, then the line (green above 50%, red below)
+            mid = bot - (bot - top) * 0.5
+            for (xa, ya), (xb, yb) in zip(xy, xy[1:]):
+                col = GREEN if (ya + yb) / 2 <= mid else RED
+                cv.create_polygon(xa, mid, xa, ya, xb, yb, xb, mid, fill="#16301f" if col == GREEN else "#3a1c1c",
+                                  outline="")
+                cv.create_line(xa, ya, xb, yb, fill=col, width=2)
+            from datetime import datetime
+            for t, anchor, x in ((t0, "w", x0), (t1, "e", x1)):
+                cv.create_text(x, bot + 14, text=datetime.fromtimestamp(t).strftime("%a %I:%M %p").replace(" 0", " "),
+                               anchor=anchor, fill=GREY, font=(FONT, 9))
+        cv.create_text(4, bot + 44, text="Recorded while the overlay is running; ESPN only shares the "
+                       "current number.", anchor="w", fill="#6b778a", font=(FONT, 9), width=Wd - 8)
+        cv.configure(height=bot + 64)
+
+    def _hover(self, e):
+        self.cv.delete("tip")
+        top, bot, x0, x1, pts = getattr(self, "_geom", (0, 0, 0, 0, []))
+        if len(pts) < 2 or not (x0 <= e.x <= x1):
+            return
+        t0, t1 = pts[0][0], max(pts[-1][0], pts[0][0] + 1)
+        t = t0 + (e.x - x0) / (x1 - x0) * (t1 - t0)
+        sample = min(pts, key=lambda q: abs(q[0] - t))
+        x = x0 + (x1 - x0) * (sample[0] - t0) / (t1 - t0)
+        y = bot - (bot - top) * sample[1]
+        from datetime import datetime
+        label = f"{datetime.fromtimestamp(sample[0]).strftime('%a %I:%M %p').replace(' 0', ' ')}   {sample[1] * 100:.0f}%"
+        if len(sample) > 3:
+            label += f"   {sample[2]:.1f}–{sample[3]:.1f}"
+        self.cv.create_line(x, top, x, bot, fill="#445063", tags="tip")
+        self.cv.create_oval(x - 4, y - 4, x + 4, y + 4, fill=WHITE, outline="", tags="tip")
+        tid = self.cv.create_text(min(max(x, x0 + 90), x1 - 90), top - 10, text=label, fill=WHITE,
+                                  font=(FONT, 9, "bold"), tags="tip")
+        bx = self.cv.bbox(tid)
+        bg = self.cv.create_rectangle(bx[0] - 6, bx[1] - 3, bx[2] + 6, bx[3] + 3, fill="#2a3340", outline="",
+                                      tags="tip")
+        self.cv.tag_lower(bg, tid)
+
+
+def win_history(overlay):
+    """This week's [(time, win, my score, their score)] samples for my matchup."""
+    h = load_state().get("winhist") or {}
+    d = overlay.last or {}
+    if h.get("league") != LEAGUE_ID or h.get("week") != d.get("week"):
+        return []
+    return [tuple(q) for q in h.get("pts", [])]
 
 
 class HistoryPage:
@@ -4015,7 +4688,7 @@ class HistoryPage:
         for r in ticks:
             ry = top + (r - 1) / (size - 1) * (bottom - top)
             cv.create_text(4, ry, text=str(r), anchor="w", fill=GREY, font=(FONT, 9))
-            cv.create_line(left, ry, right, ry, fill="#636366", dash=(4, 4))
+            cv.create_line(left, ry, right, ry, fill="#5d697c", dash=(4, 4))
         years = h["years"]
         pts = []
         self._hover_pts = []
@@ -4063,7 +4736,7 @@ class HistoryPage:
         for kind, geo in shapes:
             if kind == "box":
                 x1, y1, x2, y2 = (v * ss for v in geo)
-                g.rounded_rectangle((x1, y1, x2 - 1, y2 - 1), radius=12 * ss, outline=hex_rgb("#3a3a3c"),
+                g.rounded_rectangle((x1, y1, x2 - 1, y2 - 1), radius=12 * ss, outline=hex_rgb("#364150"),
                                     width=ss)
             elif kind == "chart":
                 pts, base = geo
@@ -4108,8 +4781,8 @@ class HistoryPage:
         w, h = f.measure(text) + 20, 28
         bx = min(max(0, x - w / 2), self.WIDTH - w)
         by = y - h - 12 if y - h - 12 > y1 else y + 12      # above the point, or below near the top
-        cv.create_line(x, y1 + 20, x, y2 - 30, fill="#48484a", tags="tip")
-        cv.create_rectangle(bx, by, bx + w, by + h, fill="#2c2c2e", outline=GREEN, tags="tip")
+        cv.create_line(x, y1 + 20, x, y2 - 30, fill="#445063", tags="tip")
+        cv.create_rectangle(bx, by, bx + w, by + h, fill="#2a3340", outline=GREEN, tags="tip")
         cv.create_text(bx + w / 2, by + h / 2, text=text, fill=WHITE, font=(FONT, 10, "bold"), tags="tip")
         r = 6
         cv.create_oval(x - r, y - r, x + r, y + r, fill=GREEN, outline=WHITE, width=2, tags="tip")
@@ -4175,6 +4848,8 @@ def open_login_dialog(overlay, on_saved=None):
             if ok and not prev:
                 msg = "Saved. (This league has no past seasons on ESPN.)"
             win.after(0, lambda: win.winfo_exists() and status.configure(text=msg, fg=GREEN if ok else RED))
+            if ok:
+                overlay.root.after(0, overlay.retry_login_images)
             if ok and on_saved:
                 overlay.root.after(0, on_saved)
             overlay.root.after(0, overlay.refresh_settings_page)
@@ -4202,8 +4877,8 @@ def open_login_dialog(overlay, on_saved=None):
 
 
 # standings palette
-S_BOX, S_LINE, S_CONN, S_MINE = "#1c1c1e", "#2c2c2e", "#48484a", "#2f6b3e"
-S_STRIPE, S_ME_ROW = "#161618", "#15241a"
+S_BOX, S_LINE, S_CONN, S_MINE = "#19202b", "#2a3340", "#445063", "#2f6b3e"
+S_STRIPE, S_ME_ROW = "#141922", "#15241a"
 
 
 class StandingsWindow:
@@ -4369,7 +5044,7 @@ class StandingsWindow:
         cv = self.cv
         shapes = []                                   # drawn smooth with Pillow, under the text
         winners = {}
-        dim = "#8e8e93"
+        dim = "#8b96a8"
 
         def team_for(slot):
             if slot[0] == "seed":
