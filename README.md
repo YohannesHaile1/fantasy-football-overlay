@@ -25,13 +25,17 @@ It refreshes every 10 seconds while games are live and once a minute otherwise.
 
 1. Install Python 3.10 or newer from [python.org](https://www.python.org/downloads/). It includes Tk, the window library the app uses.
 2. Install the packages it needs:
-   ```
+
+   ```bash
    python -m pip install pillow resvg-py certifi
    ```
+
 3. Run it:
-   ```
+
+   ```bash
    python fantasy_overlay_setup_test.pyw
    ```
+
    On Windows you can also double-click the file.
 
 ### Or build a standalone app
@@ -54,6 +58,7 @@ Your league must be **viewable to the public**. If it isn't, ask the commissione
 League history, past seasons and custom uploaded team logos need your ESPN sign-in. In the app, open **Settings → ESPN sign-in** and follow the steps there to paste two browser cookies (`espn_s2` and `SWID`).
 
 These cookies work like a password for your ESPN account:
+
 - They are saved only on your computer, in the app's settings file.
 - They are sent only to ESPN.
 - Never share them or commit them to a repository.
@@ -68,20 +73,23 @@ These cookies work like a password for your ESPN account:
 
 ## Your data
 
-Your league, team, settings and sign-in are stored on your computer only:
+Your league, team, settings and sign-in are stored on your computer only.
 
-- **Built app:** in your user settings folder.
-  | System | Settings folder |
-  |---|---|
-  | Windows | `%APPDATA%\FantasyOverlay\` |
-  | macOS | `~/Library/Application Support/FantasyOverlay/` |
-- **Run with Python:** in `overlay_state_test.json`, next to the script. Git ignores this file (`.gitignore`), so it isn't committed by accident.
+When you run the built app, they're saved in your user settings folder:
+
+| System  | Settings folder                                 |
+| ------- | ----------------------------------------------- |
+| Windows | `%APPDATA%\FantasyOverlay\`                     |
+| macOS   | `~/Library/Application Support/FantasyOverlay/` |
+
+When you run the script with Python, they're saved in `overlay_state_test.json` next to the script.
+Git ignores that file (`.gitignore`), so it isn't committed by accident.
 
 The app has no league built in, and nothing personal is part of the code.
 
 ## Tests
 
-```
+```bash
 python -m unittest discover tests
 ```
 
