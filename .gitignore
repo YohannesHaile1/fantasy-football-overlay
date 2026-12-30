@@ -227,3 +227,5 @@ __marimo__/
 packaging/FantasyOverlay.pyw
 # local window/league state (personal; the real one with ESPN cookies lives in AppData)
 overlay_state*.json
+# old version with a league ID and team name built in (personal)
+fantasy_overlay.pyw
